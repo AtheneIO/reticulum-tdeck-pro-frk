@@ -228,7 +228,7 @@ Arduino core. Found by probing candidate pairs. Devices on the bus:
 
 | Address | Device |
 |---|---|
-| 0x1A | CST328 touch |
+| 0x1A | CST328 or CST3530 touch (see "Touch controllers" below) |
 | 0x28 | unidentified |
 | 0x34 | TCA8418 keyboard |
 | 0x55 | BQ27220 fuel gauge |
@@ -315,21 +315,162 @@ later boot reads it back in milliseconds. A config value other than `"auto"`
 overrides the saved one; deleting the file re-runs detection. A found modem
 is powered back down (GPIO 41 low), since nothing here drives it.
 
+## Touch controllers: CST328 and CST3530 (2026-12)
+
+`lib/cst328.py` drives both chips LilyGO has fitted at 0x1A: the CST328
+and the CST3530 that later V1.1 batches carry (issue #19). The chip is
+detected without relying on the board revision and reported once in
+the log (`[board] touch: cst3530 at 0x1a, panel 240x320, firmware ...`). The
+event contract (DOWN/MOVE/UP with edge timestamps), the reset-as-sleep
+model, the async-refresh backlog in `board_tdeck_pro.py` and the gesture
+layer above it are unchanged.
+
+**Attribution.** The CST3530 support is adapted from
+varna9000/reticulum-tdeck commit `c413d68547690bedb0de6883d2778e0c22e6052b`
+(MIT, the license of this repository): the driver path, the probe phases
+and the regression tests. Only protocol facts come from the vendor sources
+(LilyGO `touch_hyn_core`, Hynitron `hyn_driver`, SensorLib); no vendor code
+is copied.
+
+**Root cause.** LilyGO [changed controllers during V1.1 production](https://github.com/Xinyuan-LilyGO/T-Deck-Pro/issues/37) without changing the board revision. Both chips ACK at `0x1A`; the original firmware only spoke the CST328 protocol. The upstream candidate asked for the CST3530 info block
+(`D0 03 00 00`) straight after reset, got no `0xCACA`, fell through to the
+CST328 register read (a CST3530 ACKs it) and drove the chip as a CST328,
+although the CST328 debug signature read `0x0000` and the dimensions 0. LilyGO's
+order does work: reset low 20 ms, 50 ms settle, `D0 00 04 00` twice 1 ms
+apart, `D0 00 00 00`, `D0 00 0C 00`, `D0 00 01 00`, then `D0 03 00 00` and a
+separate 50-byte read. It returned chip type `0xCACA220E` and a 240x320 panel.
+Both the driver and `tools/tdeck_pro_touch_probe.py` now use that order.
+
+What differs from the upstream commit, besides the order:
+
+- The CST328 is never *identified* by the driver, only inferred: a chip
+  that answers without `0xCACA` once 200 ms have passed since the pulse.
+  The log says so. After that the device-verified CST328 path runs exactly
+  as before (one 6-byte read into a preallocated buffer, every pass while a
+  finger is down). A chip found once stays that chip, so later wakes send a
+  CST328 none of the CST3530 words. The probe goes further: it calls a chip
+  a CST328 only if the CST328's own debug signature (`0xCACA` at `0xD1FE`)
+  confirms it, and otherwise prints `unknown` and the raw bytes.
+- The CST3530 is read on INT, as the vendor driver does. A finger known to
+  be down is re-read every 100 ms without a fresh edge, so a lost lift edge
+  cannot leave a DOWN stuck.
+- Reports go into preallocated buffers. Frames with a non-position type, a
+  record count over 10 or a bad checksum are acknowledged and dropped,
+  re-read on the next pass, and after three in a row the stroke is closed
+  with UP and the chip is reset.
+- A CST3530 lift report raises INT itself. One edge with a lift report is
+  therefore a repeat, not a tap; the "short tap between polls" DOWN+UP needs
+  at least a press edge and a lift edge.
+- Auto-sleep is handled as upstream did it: a refused read is followed by
+  the wake preamble and the mode words, then one more read. If that read
+  fails too, the chip goes back into reset and is found again on the next
+  pass.
+
+### Identify the controller without flashing
+
+With Reticulum running on a Pro and the USB MicroPython REPL available,
+run the RAM-only probe from this checkout (`PORT` is the actual serial port):
+
+```bash
+mpremote connect "$PORT" resume exec 'PHASE=0' run tools/tdeck_pro_touch_probe.py
+```
+
+The probe temporarily interrupts the app, drives touch reset, and prints
+the controller and its signature; it does not install firmware. Restart
+the app afterward. `unknown` is inconclusive; an I2C ACK by itself is not
+identification. Touch starts with the existing portrait coordinate mapping
+and reports the same `DOWN`, `MOVE`, and `UP` events; no gesture or UI
+changes are needed.
+
+### Hardware validation
+
+- One V1.1 unit returned the CST3530 signature and 240×320 dimensions.
+  The new driver detected it across three touch-controller reset/wake
+  cycles when run in RAM. These were not whole-device sleep cycles.
+- After an app-only update through the existing M5Launcher layout, the
+  owner confirmed touchscreen operation in Reticulum. A pre-boot readback
+  matched the app image and all flash outside its slot stayed byte-identical.
+- Individual gesture, corner accuracy, idle timing, and system sleep/wake
+  results were not separately recorded. This build was not retested on
+  physical CST328 hardware. The merged clean-install image was checked as
+  an artifact and was not flashed.
+
+### Safe update with M5Launcher
+
+1. Download `tdeck_pro_update.bin` and `SHA256SUMS` from the fork's release.
+   Compare `shasum -a 256 tdeck_pro_update.bin` with the listed hash. Do
+   not use `tdeck_pro_firmware.bin`: the merged image includes replacement
+   boot, partition, and filesystem data. Do not run `erase-flash` or delete
+   the original Launcher app entry.
+2. With the existing Reticulum app running, use
+   `mpremote connect "$PORT" resume exec 'from esp32 import Partition; print(Partition(Partition.RUNNING).info())'`.
+   Confirm the offset and size (fields three and four) against a read of
+   the real partition table. Enter ESP32 download mode (hold BOOT, press
+   RESET, release BOOT), then read the table with
+   `esptool --chip esp32s3 --port "$PORT" --after no-reset read-flash 0x8000 0x1000 partition-table-live.bin`.
+   Decode it with ESP-IDF's `components/partition_table/gen_esp32part.py`.
+   Stop if you cannot identify the existing Reticulum slot unambiguously.
+   The test layout had Reticulum at `0x1A0000`, a 2 MiB slot, and a
+   separate filesystem. Your layout can differ; `0x10000` can be M5Launcher.
+3. Use `esptool flash-id` to verify flash capacity. Read and privately save
+   the entire flash before writing (use `read-flash 0 FLASH_SIZE backup.bin`
+   with the measured byte size). Verify the dump length and checksum;
+   keep a separate SD backup if it stores chat history. Backups may contain
+   private keys, settings and messages; never upload them.
+4. Verify that the update rounded up to a 4 KiB flash-sector boundary fits
+   entirely within the confirmed Reticulum partition. Set `APP_OFFSET`
+   to that confirmed address. Using esptool 5:
+
+   ```bash
+   esptool --chip esp32s3 --port "$PORT" --after no-reset write-flash \
+     --flash-mode keep --flash-size keep --flash-freq keep \
+     "$APP_OFFSET" tdeck_pro_update.bin
+   ```
+
+5. Before reboot, read back the written app and compare it with the
+   download. For an outside-slot verification, read the full flash again
+   and compare the bytes before and after the app slot with the backup.
+   Reset without holding BOOT, select Reticulum in M5Launcher, then check
+   touch, identity, settings, and chat history. For rollback, restore only
+   the original app-slot bytes from the verified backup to the same
+   offset. Leave the launcher, OTA metadata and filesystem untouched.
+
 ## Still unresolved
 
-The CST328 touch controller answers at 0x1A but has no driver; navigation is on
-the keyboard, so nothing needs it. The device at 0x28 is unidentified. Neither
-blocks the messenger.
+The device at 0x28 is unidentified. It does not block the messenger.
 
 ## Firmware image (2026-10-09)
 
-The Pro now has a frozen-firmware build of its own, the same shape as the v1's:
+Build the Pro images from the fork checkout. Use Python 3.12 with CMake,
+Ninja, esptool 4.x and `littlefs-python` available to the build. Initialize
+the pinned Reticulum submodule first. If the relative URL resolves to a
+repository unavailable from your checkout, use the canonical source URL
+with the same pinned revision:
 
 ```bash
-bash tools/build_firmware.sh --pro
-esptool --chip esp32s3 --port /dev/cu.usbmodem* erase-flash
-esptool --chip esp32s3 --port /dev/cu.usbmodem* write-flash 0x0 tools/firmware_build/pro/tdeck_pro_firmware.bin
+git -c submodule.vendor/uP-reticulum.url=https://github.com/varna9000/micropython-reticulum.git \
+  submodule update --init --recursive
+uv run --no-project --python 3.12 --with cmake --with ninja \
+  --with littlefs-python --with 'esptool<5' bash tools/build_firmware.sh --pro
 ```
+
+If the build prints `Skipping single-flash image` after compiling the app,
+run the VFS/merge step with the Python environment that has those packages:
+
+```bash
+uv run --no-project --python 3.12 --with littlefs-python --with 'esptool<5' bash -ec '
+  d=tools/firmware_build/pro
+  python tools/build_vfs.py --board tdeck_pro --out "$d/vfs.bin"
+  vfs=$(PYTHONPATH=tools python -c "from build_vfs import parse_partition, PART_CSV; print(hex(parse_partition(PART_CSV)[0]))")
+  python -m esptool --chip esp32s3 merge_bin -o "$d/tdeck_pro_firmware.bin" \
+    --flash_mode dio --flash_size 8MB --flash_freq 80m \
+    0x0 "$d/bootloader.bin" 0x8000 "$d/partition-table.bin" \
+    0x10000 "$d/micropython.bin" "$vfs" "$d/vfs.bin"
+'
+```
+
+The offsets in the merge command are for *assembling the clean-install file*,
+not for updating a device with M5Launcher.
 
 `--pro` selects the `TDECK_PRO` variant in `tools/board_tdeck/` (quad PSRAM,
 240 MHz, separate build dir), freezes `board_tdeck_pro.py`,

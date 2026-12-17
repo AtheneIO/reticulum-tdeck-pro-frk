@@ -58,21 +58,21 @@ T-Deck v1 / Plus that does not have it yet, and it is how the T-Deck Pro is flas
 **LilyGO T-Deck Pro (ESP32-S3)**
 - **Radio**: Semtech SX1262 LoRa transceiver (shared SPI bus with display)
 - **Display**: GDEQ031T10 240×320 1-bit e-paper (portrait)
-- **Input**: TCA8418 QWERTY keyboard (I2C) + CST328 capacitive touch + DRV2605 haptic motor
+- **Input**: TCA8418 QWERTY keyboard (I2C), auto-detected CST328 or CST3530 capacitive touch, and DRV2605 haptics
 - **Audio**: PDM microphone + PCM5102A I2S DAC (or A7682E 4G modem module, auto-detected at boot)
 - **Storage**: microSD card slot (optional chat/media persistence)
 - **Battery**: LiPo with BQ27220 fuel gauge & BQ25896 PMU
 
 ## Setup
 
-Four files are published with each release (two per board):
+Choose the image for your board. The [AtheneIO Pro touch release](https://github.com/AtheneIO/reticulum-tdeck-pro-frk/releases/tag/v1.17.0-athene.1) contains the two Pro images and their SHA-256 checksums. The v1 / Plus files below refer to upstream releases.
 
 | File | Board | Use it when | Keeps identity & messages? |
 |---|---|---|---|
 | `tdeck_firmware.bin` (4 MB) | T-Deck v1 / Plus | First install, or when you want a clean device | No — sets up fresh storage |
 | `tdeck_update.bin` (~1.9 MB) | T-Deck v1 / Plus | Updating an existing install (M5Launcher or USB `0x10000`) | **Yes** |
 | `tdeck_pro_firmware.bin` (4 MB) | T-Deck Pro | First install, or when you want a clean device | No — sets up fresh storage |
-| `tdeck_pro_update.bin` (~2.0 MB) | T-Deck Pro | Updating an existing install (USB `0x10000`) | **Yes** |
+| `tdeck_pro_update.bin` (~2.0 MB) | T-Deck Pro | Updating the existing Reticulum app partition | **Yes**, when written to the verified app slot only |
 
 `tdeck_firmware.bin` is the complete image and works **both ways**: install it from an SD card
 through M5Launcher (Option A) or flash it over USB with esptool (Option B). It is the same download
@@ -165,6 +165,8 @@ Frozen modules execute directly from flash ROM — zero RAM overhead, instant im
 
 #### T-Deck Pro (e-ink)
 
+**Already using M5Launcher on a Pro?** Follow the [M5Launcher-safe update guide](PORT-TDECK-PRO.md#safe-update-with-m5launcher). The commands below are for a standalone layout. On a Launcher layout, `0x10000` can be the launcher itself. Use the app-only image at the verified Reticulum slot; never use the full image or a whole-flash erase for this update.
+
 Two hardware options in `tdeck_pro_config.py` default to `"auto"` and can be overridden before building or on the device:
 
 - `BOARD_REV`: `"auto"` (default) detects the revision at boot over I2C the way LilyGO documents it (a DRV2605 at 0x5A is V1.1, an XL9555 at 0x20 is MAX); set `"1.0"`, `"1.1"` or `"max"` to override. The revisions differ in the panel reset line and the 1.8 V gate; a V1.1 on the V1.0 map can boot to a blank panel.
@@ -187,7 +189,7 @@ The touch panel carries the same navigation by finger. A tap on a row selects it
 The Pro gets its own image: `bash tools/build_firmware.sh --pro` writes
 `tools/firmware_build/pro/tdeck_pro_firmware.bin` (full, 4 MB) and `tdeck_pro_update.bin` (app
 only). It is a separate build variant — quad PSRAM instead of the v1's octal, the e-ink, TCA8418
-keyboard, CST328 touch, DRV2605 haptics and BQ27220 fuel-gauge drivers frozen in, `board_id` preset
+keyboard, CST328/CST3530 touch, DRV2605 haptics and BQ27220 fuel-gauge drivers frozen in, `board_id` preset
 to `tdeck_pro`, and **no UART REPL**: UART0's RX pin is the Pro's GPS TX, and the GPS stream fills
 the stdin buffer the USB port shares, which leaves USB deaf to Ctrl-C while the app runs. Flash a
 fresh Pro with:
@@ -197,7 +199,7 @@ esptool --chip esp32s3 --port /dev/cu.usbmodem* erase-flash
 esptool --chip esp32s3 --port /dev/cu.usbmodem* write-flash 0x0 tools/firmware_build/pro/tdeck_pro_firmware.bin
 ```
 
-To update an already-flashed Pro without wiping `/rns` (identity, settings, favourites), flash only the app image at `0x10000` (no `erase-flash`):
+For a **standalone** Reticulum Pro install, verify that `0x10000` is its app partition before using the following app-only update. Do not use this command for M5Launcher:
 
 ```bash
 esptool --chip esp32s3 --port /dev/cu.usbmodem* write-flash 0x10000 tools/firmware_build/pro/tdeck_pro_update.bin

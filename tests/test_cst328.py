@@ -1,9 +1,14 @@
-# Host-side tests for the T-Deck Pro touch driver (CST328). Run:
+# Host-side tests for the T-Deck Pro touch driver (CST328 and CST3530). Run:
 #   /opt/homebrew/bin/python3 tests/test_cst328.py
 #
-# Register sequences come from tools/tdeck_pro_touch_probe.py on a V1.1
-# board (2026-10-10): status nibble 6 = contact, 0xB = lifted but still
+# CST328 register sequences come from tools/tdeck_pro_touch_probe.py on a
+# V1.1 board (2026-10-10): status nibble 6 = contact, 0xB = lifted but still
 # reported with the last position, INT = one falling edge per contact report.
+#
+# The CST3530 section is adapted from varna9000/reticulum-tdeck commit
+# c413d68 (MIT). Its detection order is the one confirmed on a V1.1 unit
+# (wake preamble, mode words, then the info request); its report format is
+# from the vendor sources and not yet checked on hardware.
 
 import os
 import sys
@@ -96,6 +101,7 @@ class FakeI2C:
         self.attempts = 0          # every read tried, answered or not
         self.count_hi = 0          # junk for the count byte's high nibble
         self.on_read = None        # called once, in the middle of a read
+        self.nack4 = False         # refuse 4-byte writes (the CST3530 command words)
 
     def readfrom_mem(self, addr, reg, n, addrsize=8):
         assert addr == 0x1A and addrsize == 16, (addr, addrsize)
@@ -120,9 +126,22 @@ class FakeI2C:
 
     def writeto(self, addr, data):
         assert addr == 0x1A
+        self.attempts += 1
         if self.dead:
             raise OSError(19)
+        if self.nack4 and len(data) == 4:
+            raise OSError(19)
         self.writes.append(bytes(data))
+
+    def readfrom(self, addr, n):
+        """A plain read (the CST3530 info request) on a CST328: never
+        0xCA 0xCA at [2..3]. Modelled as zeros."""
+        assert addr == 0x1A
+        self.attempts += 1
+        if self.dead:
+            raise OSError(19)
+        self.reads.append(("raw", n))
+        return bytes(n)
 
     # helpers that script the chip the way the probe saw it
     def _point(self, offset, x, y, status, pressure, fid):
@@ -149,10 +168,97 @@ class FakeI2C:
         self.count = 0
 
 
-def new():
+PREAMBLE = b"\xD0\x00\x04\x00"
+NORMAL = [b"\xD0\x00\x00\x00", b"\xD0\x00\x0C\x00", b"\xD0\x00\x01\x00"]
+INFO = b"\xD0\x03\x00\x00"
+READ = b"\xD0\x07\x00\x00"
+END = b"\xD0\x00\x02\xAB"
+
+
+class FakeCST3530:
+    """The command-word chip. A 4-byte write selects what the next plain
+    read returns. As on the V1.1 unit, the info block carries 0xCACA only
+    when the wake preamble and the mode words came first; asked straight
+    after reset it reads as zeros. 'doze' models the auto-sleep: the next
+    write fails and wakes it. A CST328 register read is a test failure."""
+
+    def __init__(self):
+        self.records = b""
+        self.dead = False
+        self.doze = False
+        self.bad_sum = False
+        self.bad_count = False
+        self.reads = []            # n per plain read
+        self.writes = []
+        self.stamps = []           # the fake clock at each write
+        self.attempts = 0
+        self._pending = b""
+
+    def info(self):
+        b = bytearray(50)
+        b[0:4] = b"\x0E\x22\xCA\xCA"           # 0xCACA220E, as read on the unit
+        b[28:32] = b"\xF0\x00\x40\x01"         # 240 x 320
+        b[32:36] = b"\x01\x00\x02\x00"
+        return bytes(b)
+
+    def frame(self):
+        n = len(self.records) // 5
+        cs = (0x55 + sum(self.records)) & 0xFFFF
+        if self.bad_sum:
+            cs ^= 0x0100
+        return bytes([cs & 0xFF, cs >> 8, 0xFF, 0xFF if self.bad_count else n]) + self.records
+
+    def writeto(self, addr, data):
+        assert addr == 0x1A
+        self.attempts += 1
+        if self.dead:
+            raise OSError(19)
+        if self.doze:
+            self.doze = False
+            raise OSError(19)
+        data = bytes(data)
+        if data == INFO:
+            ok = self.writes[-5:] == [PREAMBLE, PREAMBLE] + NORMAL
+            self._pending = self.info() if ok else bytes(50)
+        elif data == READ:
+            self._pending = self.frame()
+        else:
+            self._pending = b""
+        self.writes.append(data)
+        self.stamps.append(_clock[0])
+
+    def readfrom(self, addr, n):
+        assert addr == 0x1A
+        self.attempts += 1
+        if self.dead:
+            raise OSError(19)
+        self.reads.append(n)
+        out, self._pending = self._pending[:n], self._pending[n:]
+        return out + bytes(n - len(out))
+
+    def readfrom_into(self, addr, buf):
+        buf[:] = self.readfrom(addr, len(buf))
+
+    def readfrom_mem(self, addr, reg, n, addrsize=8):
+        raise AssertionError("CST328 register read 0x%04x sent to a CST3530" % reg)
+
+    def _rec(self, x, y, event, fid=0):
+        return bytes([x & 0xFF, y & 0xFF, 60, ((y >> 8) << 4) | ((x >> 8) & 0x0F), (event << 4) | fid])
+
+    def contact(self, x, y, event=1):
+        self.records = self._rec(x, y, event)
+
+    def contact2(self, x, y, x2, y2):
+        self.records = self._rec(x, y, 2) + self._rec(x2, y2, 1, fid=1)
+
+    def lifted(self, x, y):
+        self.records = self._rec(x, y, 0)
+
+
+def new(chip="cst328"):
     _clock[0] = 1000
     FakePin.created = []
-    i2c = FakeI2C()
+    i2c = FakeI2C() if chip == "cst328" else FakeCST3530()
     t = cst328.CST328(i2c, 12, 38)
     pins = {p.gpio: p for p in FakePin.created}
     return i2c, t, pins[12], pins[38]
@@ -375,19 +481,28 @@ def test_wake_pulses_once_then_retries():
     ok = t.wake()
     check("later calls do not pulse again", rst.history == [0, 1], repr(rst.history))
     i2c.dead = False
+    _clock[0] += 200                    # past the settle time and the CST3530 detect window
     ok = t.wake()
     check("ready once the chip answers", ok is True and t.ready is True and t.asleep is False)
     check("wake read the count register", i2c.reads[-1] == (0xD005, 1), repr(i2c.reads))
+    check("and took it for a CST328", t.chip == "cst328" and t.info is None, repr(t.chip))
     reads = len(i2c.reads)
     evs = t.poll()
     check("no stale latch after wake", evs == [] and len(i2c.reads) == reads)
 
 
 def test_wake_when_not_asleep_only_checks():
+    # Constructing the driver drives reset high, which may be the chip
+    # leaving reset; the settle time and the detect window count from there.
     i2c, t, int_pin, rst = new()
     rst.history = []
     ok = t.wake()
-    check("fresh driver: no pulse, just a read, ready", ok is True and rst.history == [] and t.ready)
+    check("fresh driver: no pulse, nothing on the bus while settling",
+          ok is False and rst.history == [] and i2c.attempts == 0, repr(rst.history))
+    _clock[0] += 200
+    ok = t.wake()
+    check("fresh driver: still no pulse, ready after the detect window",
+          ok is True and rst.history == [] and t.ready and t.chip == "cst328", repr(t.chip))
 
 
 
@@ -469,7 +584,10 @@ def test_service_wakes_with_the_screen_and_sleeps_without_it():
     evs = t.service(False)
     check("screen off, already asleep: nothing, no traffic", evs == [] and i2c.attempts == 0)
     evs = t.service(True)
-    check("screen on: woken and ready on the first pass", evs == [] and t.ready and rst.value() == 1)
+    check("screen on: reset released, settling", evs == [] and not t.ready and rst.value() == 1)
+    _clock[0] += 200
+    evs = t.service(True)
+    check("ready on a later pass", evs == [] and t.ready, repr(evs))
     i2c.contact(30, 30)
     int_pin.fire()
     evs = t.service(True)
@@ -494,7 +612,7 @@ def test_service_presence_needs_no_scan_and_survives_a_low_reset_line():
         t.service(True)                 # the key loop calls again at once
     check("retries are spaced, not one per call", i2c.attempts == n, "%d -> %d" % (n, i2c.attempts))
     check("one pulse only", rst.history.count(0) == 2, repr(rst.history))   # sleep() + the pulse
-    _clock[0] += 60
+    _clock[0] += 200
     i2c.dead = False
     evs = t.service(True)
     check("answers on a later pass: ready", evs == [] and t.ready is True)
@@ -513,10 +631,14 @@ def test_service_gives_up_on_an_absent_chip_until_the_screen_next_wakes():
         t.service(True)
         _clock[0] += 60
     check("no more bus traffic after giving up", i2c.attempts == n, "%d -> %d" % (n, i2c.attempts))
-    check("it tried for about two seconds, not forever", 20 <= n <= 60, str(n))
+    # Two bus attempts per try (the wake preamble's first word may fail),
+    # three once the detect window has passed (then the CST328 read too).
+    check("it tried for about two seconds, not forever", 20 <= n <= 130, str(n))
     t.service(False)                    # screen dark
     i2c.dead = False
-    t.service(True)                     # next wake: try again
+    t.service(True)                     # next wake: pulse, then try again
+    _clock[0] += 200
+    t.service(True)
     check("a chip that comes back is picked up on the next screen wake",
           t.ready is True and t.gave_up is False)
 
@@ -529,6 +651,175 @@ def test_edges_while_dark_leave_nothing_behind():
     evs = t.service(True)
     evs += t.service(True)
     check("no phantom tap after wake", evs == [], repr(evs))
+
+
+# --- CST3530 (issue #19) --------------------------------------------------------
+
+def test_cst3530_detected_after_wake_and_mode_words():
+    print("cst3530")
+    i2c, t, int_pin, rst = new("cst3530")
+    t.sleep()
+    t.wake()                            # the pulse: 20 ms low
+    _clock[0] += 49
+    t.wake()
+    check("nothing on the bus within 50 ms of the pulse", i2c.attempts == 0, str(i2c.attempts))
+    _clock[0] += 1
+    ok = t.wake()
+    check("found at 50 ms", ok is True and t.ready and t.chip == "cst3530", repr(t.chip))
+    check("preamble twice, the three mode words, THEN the info request (the confirmed order)",
+          i2c.writes == [PREAMBLE, PREAMBLE] + NORMAL + [INFO], repr(i2c.writes))
+    check("the preamble words are 1 ms apart", i2c.stamps[1] - i2c.stamps[0] == 1, repr(i2c.stamps))
+    check("info block read separately, 50 bytes", i2c.reads == [50], repr(i2c.reads))
+    check("panel 240x320 and firmware kept", t.info == (240, 320, 0x00020001), repr(t.info))
+
+
+def test_cst328_is_only_inferred_after_the_detect_window():
+    i2c, t, int_pin, rst = new()
+    t.sleep()
+    t.wake()
+    _clock[0] += 50
+    check("answers without 0xCACA inside the window: not yet decided",
+          t.wake() is False and t.chip is None, repr(t.chip))
+    _clock[0] += 150
+    check("after it: the legacy CST328 path", t.wake() is True and t.chip == "cst328"
+          and i2c.reads[-1] == (0xD005, 1), repr(i2c.reads))
+    t.sleep()
+    i2c.writes = []
+    t.wake()
+    _clock[0] += 50
+    check("a known CST328 gets no CST3530 words at the next wake",
+          t.wake() is True and i2c.writes == [], repr(i2c.writes))
+
+
+def test_cst328_refusing_command_words_still_gets_the_legacy_path():
+    i2c, t, int_pin, rst = new()
+    i2c.nack4 = True                    # every 4-byte CST3530 word is NACKed
+    t.sleep()
+    t.wake()
+    _clock[0] += 50
+    check("refused command words inside the window: retried, not decided",
+          t.wake() is False and t.chip is None and not t.ready, repr(t.chip))
+    _clock[0] += 150
+    check("after it: the legacy register read, taken for a CST328",
+          t.wake() is True and t.chip == "cst328" and i2c.reads[-1] == (0xD005, 1), repr(i2c.reads))
+    i2c.contact(40, 50)
+    int_pin.fire()
+    evs = t.poll()
+    check("and its touches are read the CST328 way",
+          evs == [(cst328.DOWN, 40, 50, _clock[0])] and i2c.reads[-1] == (0xD000, 6), repr(evs))
+
+
+def _ready3530():
+    i2c, t, int_pin, rst = new("cst3530")
+    t.sleep()
+    t.wake()
+    _clock[0] += 50
+    t.wake()
+    i2c.writes = []
+    i2c.reads = []
+    _clock[0] = 1000
+    return i2c, t, int_pin, rst
+
+
+def test_cst3530_tap_is_down_then_up_on_int():
+    i2c, t, int_pin, rst = _ready3530()
+    check("idle: no reads without INT", t.poll() == [] and i2c.reads == [])
+    i2c.contact(200, 300)               # y needs its high nibble
+    int_pin.fire()
+    evs = t.poll()
+    check("DOWN at the decoded 12-bit point", evs == [(cst328.DOWN, 200, 300, 1000)], repr(evs))
+    check("report word, one 9-byte read, end word",
+          i2c.writes == [READ, END] and i2c.reads == [9], repr((i2c.writes, i2c.reads)))
+    _clock[0] += 20
+    check("finger down, no edge, inside the watchdog: no read", t.poll() == [] and i2c.reads == [9])
+    i2c.lifted(201, 302)
+    int_pin.fire()
+    evs = t.poll()
+    check("the lift report is UP at the last contact point", evs == [(cst328.UP, 200, 300, 1020)], repr(evs))
+
+
+def test_cst3530_lost_lift_edge_does_not_stick():
+    i2c, t, int_pin, rst = _ready3530()
+    i2c.contact(60, 60)
+    int_pin.fire()
+    t.poll()
+    i2c.lifted(60, 60)                  # its INT edge never arrives
+    _clock[0] += 100
+    evs = t.poll()
+    check("the watchdog read closes the stroke", evs == [(cst328.UP, 60, 60, 1100)], repr(evs))
+
+
+def test_cst3530_lone_lift_report_is_not_a_tap():
+    i2c, t, int_pin, rst = _ready3530()
+    i2c.lifted(100, 50)
+    int_pin.fire()                      # one edge: a repeat of a lift
+    check("one edge and a lift report: nothing", t.poll() == [] and t.touching() is False)
+    int_pin.fire()                      # press report...
+    _clock[0] = 1015
+    int_pin.fire()                      # ...and lift report, both between polls
+    evs = t.poll()
+    check("two edges: a short tap, DOWN then UP with the edge times",
+          evs == [(cst328.DOWN, 100, 50, 1000), (cst328.UP, 100, 50, 1015)], repr(evs))
+
+
+def test_cst3530_second_finger_is_checksummed_and_ignored():
+    i2c, t, int_pin, rst = _ready3530()
+    i2c.contact2(116, 32, 111, 288)
+    int_pin.fire()
+    evs = t.poll()
+    check("only the first finger", evs == [(cst328.DOWN, 116, 32, 1000)], repr(evs))
+    check("second record fetched with a bare 5-byte read before the end word",
+          i2c.reads == [9, 5] and i2c.writes == [READ, END], repr((i2c.reads, i2c.writes)))
+
+
+def test_cst3530_corrupt_frames_are_retried_then_reset():
+    i2c, t, int_pin, rst = _ready3530()
+    i2c.bad_count = True
+    i2c.contact(50, 50)
+    int_pin.fire()
+    evs = t.poll()
+    check("an impossible record count: no events, no extra read, still acknowledged",
+          evs == [] and i2c.reads == [9] and i2c.writes == [READ, END], repr((i2c.reads, i2c.writes)))
+    i2c.bad_count = False
+    evs = t.poll()
+    check("re-read on the next pass, edge time kept", evs == [(cst328.DOWN, 50, 50, 1000)], repr(evs))
+    i2c.bad_sum = True
+    for _ in range(3):
+        _clock[0] += 100
+        evs = t.poll()
+    check("three bad checksums under a finger: UP, and the chip goes back into reset",
+          [e[:3] for e in evs] == [(cst328.UP, 50, 50)] and t.asleep and rst.value() == 0, repr(evs))
+
+
+def test_cst3530_doze_is_woken_by_the_preamble():
+    i2c, t, int_pin, rst = _ready3530()
+    rst.history = []
+    i2c.doze = True
+    i2c.contact(70, 80)
+    int_pin.fire()
+    evs = t.poll()
+    check("the tap is delivered", evs == [(cst328.DOWN, 70, 80, 1000)], repr(evs))
+    check("refused read, then the preamble and mode words, then the read again",
+          i2c.writes == [PREAMBLE, PREAMBLE] + NORMAL + [READ, END], repr(i2c.writes))
+    check("no reset pulse", rst.history == [] and t.ready, repr(rst.history))
+
+
+def test_cst3530_dead_chip_closes_the_stroke_and_is_found_again():
+    i2c, t, int_pin, rst = _ready3530()
+    i2c.contact(5, 5)
+    int_pin.fire()
+    t.poll()
+    i2c.dead = True
+    _clock[0] += 100
+    evs = t.poll()
+    check("UP for the held finger", [e[:3] for e in evs] == [(cst328.UP, 5, 5)], repr(evs))
+    check("chip put back in reset", t.asleep is True and rst.value() == 0)
+    i2c.dead = False
+    evs = t.service(True)
+    _clock[0] += 60
+    evs += t.service(True)
+    check("the next passes pulse it and find the CST3530 again",
+          evs == [] and t.ready and t.chip == "cst3530", repr((t.ready, t.chip)))
 
 
 # --- review fixes: the image and the board glue --------------------------------
@@ -559,6 +850,10 @@ def test_board_glue():
     check("the board makes one call per pass", "touch.service(_gui._screen_on)" in service)
     check("no boot-time scan decides whether touch exists",
           "TOUCH_ADDR in i2c.scan()" not in src)
+    check("the detected chip is reported once, from the driver",
+          "touch.chip" in service and "touch.info" in service)
+    check("the no-answer message does not assume a CST328",
+          "CST328 did not answer" not in src)
 
 
 # --- board wiring ------------------------------------------------------------
@@ -596,6 +891,16 @@ if __name__ == "__main__":
     test_service_presence_needs_no_scan_and_survives_a_low_reset_line()
     test_service_gives_up_on_an_absent_chip_until_the_screen_next_wakes()
     test_edges_while_dark_leave_nothing_behind()
+    test_cst3530_detected_after_wake_and_mode_words()
+    test_cst328_is_only_inferred_after_the_detect_window()
+    test_cst328_refusing_command_words_still_gets_the_legacy_path()
+    test_cst3530_tap_is_down_then_up_on_int()
+    test_cst3530_lost_lift_edge_does_not_stick()
+    test_cst3530_lone_lift_report_is_not_a_tap()
+    test_cst3530_second_finger_is_checksummed_and_ignored()
+    test_cst3530_corrupt_frames_are_retried_then_reset()
+    test_cst3530_doze_is_woken_by_the_preamble()
+    test_cst3530_dead_chip_closes_the_stroke_and_is_found_again()
     test_driver_is_in_the_firmware_image_and_the_deploy_list()
     test_board_glue()
     print()
