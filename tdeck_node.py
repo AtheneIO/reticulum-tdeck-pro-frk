@@ -1410,6 +1410,67 @@ def _drop_link(lora=True):
         _start_lora()
 
 
+# Cold stamp generation can take minutes. Cap spacing at 30 s and stop
+# after a finite window, even if generation is held on battery.
+_TCP_ANNOUNCE_DELAYS = (1, 2, 4, 8, 16) + (30,) * 18
+_tcp_announce_gen = 0                    # bumped per start: older retry chains go stale
+
+
+def _tcp_announce_try(iface):
+    """One announce over the TCP link. True only if router.announce() was
+    truthy AND the interface actually transmitted (txb grew). A missing
+    announce stamp requests one and defers (counts as a failed attempt)."""
+    global _announce_count
+    try:
+        dest = router.delivery_destination
+        stamps = dest._announce_stamps()
+        if stamps.get_stamp(dest) is None:
+            stamps.request(dest)
+            return False
+        before = iface.txb
+        if router.announce() and iface.txb > before:
+            _announce_count += 1
+            if DEBUG >= 1:
+                print("[TCP] Announced as:", NODE_NAME)
+            return True
+    except Exception as e:
+        if DEBUG >= 2:
+            print("[TCP] announce error:", e)
+    return False
+
+
+def _tcp_announce_live(iface, sock, gen):
+    return (gen == _tcp_announce_gen and _tcp_iface is iface
+            and bool(iface.online) and iface._socket is sock)
+
+
+async def _tcp_announce_retry(iface, sock, gen):
+    import uasyncio as asyncio
+    for delay in _TCP_ANNOUNCE_DELAYS:
+        await asyncio.sleep(delay)
+        if not _tcp_announce_live(iface, sock, gen):
+            return
+        if _tcp_announce_try(iface):
+            return
+
+
+def _tcp_announce_start(iface):
+    """Announce now over a freshly (re)connected TCP link; on failure retry
+    in the background, bound to this iface and socket."""
+    global _tcp_announce_gen
+    _tcp_announce_gen += 1
+    gen = _tcp_announce_gen
+    sock = iface._socket
+    if _tcp_announce_try(iface):
+        return
+    try:
+        import uasyncio as asyncio
+        asyncio.create_task(_tcp_announce_retry(iface, sock, gen))
+    except Exception as e:
+        if DEBUG >= 1:
+            print("[TCP] announce retry error:", e)
+
+
 def _dial_backbone(host, port, ifac=None):
     """Bring the TCP backbone link up over the station (LoRa stops: one
     interface at a time). A link already up is taken down first (one at a
@@ -1432,9 +1493,24 @@ def _dial_backbone(host, port, ifac=None):
     if _tcp_iface is not None:
         _drop_link(lora=False)       # one at a time; the session over it is gone either way
     from urns.interfaces.tcp import TCPClientInterface
+
+    class _AnnouncingTCP(TCPClientInterface):
+        # Vendor _reconnect() calls _connect() on the same interface; announce
+        # once it is back online. The constructor's own _connect() runs before
+        # this is the current _tcp_iface, so it is skipped (started below).
+        def _connect(self):
+            r = super()._connect()
+            try:
+                if self.online and self is _tcp_iface:
+                    _tcp_announce_start(self)
+            except Exception as e:
+                if DEBUG >= 1:
+                    print("[TCP] announce hook error:", e)
+            return r
+
     iface = None
     try:
-        iface = TCPClientInterface(TCP_CONFIG)
+        iface = _AnnouncingTCP(TCP_CONFIG)
         online = bool(iface.online)
     except Exception as e:
         online = False
@@ -1455,6 +1531,11 @@ def _dial_backbone(host, port, ifac=None):
         if DEBUG >= 1:
             print("[TCP] Interface started ->", host + ":" + str(port),
                   "IFAC" if iface.ifac_signing_key else "plain")
+        try:
+            _tcp_announce_start(iface)
+        except Exception as e:
+            if DEBUG >= 1:
+                print("[TCP] announce start error:", e)
         asyncio.create_task(_ntp_sync())
         return True
     # No link now (a link that was up went with the deregistration above):
@@ -2305,10 +2386,11 @@ async def initial_announce():
     global _announced_once, _announce_count
     await asyncio.sleep(0.5)
     try:
-        router.announce()
-        _announce_count += 1
-        if DEBUG >= 1:
-            print("Announced as:", NODE_NAME)
+        if _tcp_iface is None:   # a TCP link announces itself on connect
+            router.announce()
+            _announce_count += 1
+            if DEBUG >= 1:
+                print("Announced as:", NODE_NAME)
     except Exception as e:
         if DEBUG >= 2:
             print("Initial announce error:", e)
