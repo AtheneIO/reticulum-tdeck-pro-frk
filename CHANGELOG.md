@@ -3,10 +3,13 @@
 This file tracks AtheneIO fork releases. For inherited releases, see the
 [upstream release history](https://github.com/varna9000/reticulum-tdeck/releases).
 
-## Unreleased
+## [v1.17.0-athene.2-rc.1](https://github.com/AtheneIO/reticulum-tdeck-pro-frk/releases/tag/v1.17.0-athene.2-rc.1) — 2026-12-21 (pre-release)
 
-- Separate the [fork overview and installation instructions](README.md) from
-  the [inherited documentation](docs/UPSTREAM.md). No firmware changes.
+- Announce the LXMF delivery destination after the initial TCP connection and each successful reconnect, independently of periodic Auto Announce. Wait for IFAC and interface setup, reuse cached stamps, and retry with bounded backoff. Discard retries for superseded sockets.
+- Add host regressions for connection readiness, fast reconnects, missing stamps, transmission failures and duplicate prevention. Delivery-proof and sender-status handling are unchanged.
+- Physical acceptance: two T-Deck Pros running the app-only image recovered routes across two transports without a manual announce. Two consecutive messages in each direction showed Delivered and appeared once, promptly. The clean-install image was not flashed.
+- Earlier intermittent route loss remains unexplained. This run does not establish long-term reliability or resolve every historical delivery failure.
+- Separate the [fork overview and installation instructions](README.md) from the [inherited documentation](docs/UPSTREAM.md).
 
 ## [v1.17.0-athene.1](https://github.com/AtheneIO/reticulum-tdeck-pro-frk/releases/tag/v1.17.0-athene.1) — 2026-12-17
 
